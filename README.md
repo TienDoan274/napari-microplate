@@ -45,6 +45,8 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
 
 The plugin auto-detects CUDA via `torch.cuda.is_available()`.
 
+> 📖 **Step-by-step guide with screenshots:** see [USAGE.md](USAGE.md).
+
 ## Usage
 
 1. Launch napari:
@@ -58,25 +60,38 @@ The plugin auto-detects CUDA via `torch.cuda.is_available()`.
 3. Start the plugin: **`Plugins → Microplate Pipeline`**.
 
 4. In the dock widget:
-   - pick the **Image layer** holding your microplate image,
+   - select one or more **Image layers** holding your microplate images
+     (Ctrl/Shift-click to select several → batch mode),
    - (optional) tick **Save PNG** and choose a **Save dir**,
    - click **Run Pipeline**.
 
-Two new layers are added to the viewer:
+The pipeline runs in a background thread — stage-by-stage logs stream into the
+**Logs** panel (and the terminal) while the viewer stays responsive.
+
+For each image, two layers are added and every other layer is hidden:
 
 | Layer | Type | Content |
 |-------|------|---------|
-| `aligned_plate` | Image (gray) | Plate after Stage 1 perspective warp |
-| `wells` | Shapes (rectangles) | One box per well, colored by predicted class |
+| `aligned_plate` | Image (RGB) | Plate after Stage 1 perspective warp, in original colors when the input has color (grayscale inputs stay gray) |
+| `wells` | Shapes (rectangles) | One rectangle per well — **border** colored by predicted class, with the classification confidence score rendered on each well |
 
-Well counts (`Growth / NoGrowth / NoAgar`) are shown in the napari status bar.
+Well counts (`Growth / NoGrowth / NoAgar`) are shown in the log panel and in
+the napari status bar.
+
+**Batch mode.** When you select multiple image layers, each image is processed
+in turn and its result layers are named after the source layer:
+`aligned_plate (<layer>)` and `wells (<layer>)`. After the batch only the last
+image's pair stays visible — toggle the other pairs back on in the layer list.
+If **Save PNG** is ticked, one annotated PNG per image is written as
+`pipeline_<layer>.png`.
 
 ## Configuration
 
 | Environment variable | Purpose | Default |
 |----------------------|---------|---------|
-| `MICROPLATE_HF_REPO` | HuggingFace repo id for the weights | `tiendoan274/napari-microplate-weights` |
+| `MICROPLATE_HF_REPO` | HuggingFace repo id for the weights | `tiendoan/napari-microplate-weights` |
 | `MICROPLATE_WEIGHTS_DIR` | Local folder of pre-downloaded weights (skip download) | *unset* |
+| `MICROPLATE_STAGE1_WEIGHTS` / `MICROPLATE_STAGE2_WEIGHTS` / `MICROPLATE_STAGE3_WEIGHTS` | Direct path to a single stage's weight file — overrides everything else (test a new model without touching the cache) | *unset* |
 
 To run fully offline, download the three weight files into a folder and set
 `MICROPLATE_WEIGHTS_DIR` to that folder:
@@ -98,6 +113,17 @@ result = pipe.run("plate.png")       # path to a raw microplate image
 
 print(result["boxes"])               # [(x1,y1,x2,y2,conf), ...]
 print(result["classes"])             # [0, 1, 2, ...]  (0=Growth,1=NoGrowth,2=NoAgar)
+print(result["confs"])               # classification confidence per well
+```
+
+To get the aligned plate in original colors, pass the BGR image alongside the
+grayscale one:
+
+```python
+bgr = cv2.imread("plate.png", cv2.IMREAD_COLOR)
+gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+result = pipe.run_array(gray, img_color=bgr, log=print)
+cv2.imwrite("aligned_color.png", result["plate_color"])
 ```
 
 ## License

@@ -33,7 +33,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     environment: pypi
-    # OIDC trusted publishing — cấu hình 1 lần trên pypi.org:
+    # OIDC trusted publishing — configured once on pypi.org:
     #   https://docs.pypi.org/trusted-publishers/
     permissions:
       id-token: write
@@ -46,7 +46,7 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
-        # Cách thay thế (API token): đặt secret PYPI_API_TOKEN vào repo và bỏ
-        # permissions + dùng:
+        # Alternative (API token): add a PYPI_API_TOKEN repo secret, drop
+        # permissions + use:
         #   with:
         #     password: ${{ secrets.PYPI_API_TOKEN }}

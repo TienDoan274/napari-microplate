@@ -1,4 +1,4 @@
-"""Định nghĩa model Stage 1 (EfficientNet corner regression) — port từ full_pipeline.ipynb."""
+"""Stage 1 model definition (EfficientNet corner regression) — ported from full_pipeline.ipynb."""
 
 import timm
 import torch
@@ -6,10 +6,10 @@ import torch.nn as nn
 
 
 class EfficientNetCorner(nn.Module):
-    """EfficientNet-B3 backbone + regression head xuất 4 corner (8 giá trị, sigmoid).
+    """EfficientNet-B3 backbone + regression head outputting 4 corners (8 values, sigmoid).
 
-    Input: ảnh grayscale 1 kênh. gray_to_rgb (conv 1x1) nhân bản thành 3 kênh
-    trước khi đưa vào backbone timm.
+    Input: single-channel grayscale image. gray_to_rgb (1x1 conv) replicates it
+    to 3 channels before feeding the timm backbone.
     """
 
     def __init__(self, variant='b3', dropout=0.0):

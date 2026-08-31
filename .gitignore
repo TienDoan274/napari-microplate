@@ -11,10 +11,11 @@ dist/
 # Editors / OS
 .vscode/
 .idea/
+.claude/
 .DS_Store
 Thumbs.db
 
-# Model weights (không commit — tải từ HF lúc runtime)
+# Model weights (not committed — fetched from HF at runtime)
 *.pt
 *.pth
 *.joblib

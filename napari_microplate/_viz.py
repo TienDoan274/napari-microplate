@@ -1,4 +1,4 @@
-"""Vẽ kết quả pipeline (overlay BGR) + lưu PNG. Port từ full_pipeline.ipynb."""
+"""Draw pipeline results (BGR overlay) + save PNG. Ported from full_pipeline.ipynb."""
 
 import cv2
 import numpy as np
@@ -8,18 +8,24 @@ from ._pipeline import CLASS_COLORS, CLASS_NAMES
 
 def draw_result(out, alpha_fill=0.15, box_thickness=2, show_labels=True,
                 min_box_size_for_label=18, show_index=False):
-    """Tạo canvas BGR: plate aligned + well bbox color-coded.
+    """Build a BGR canvas: aligned plate (original colors when available) + color-coded wells.
 
-    `out`: dict trả về từ MicroplatePipeline.run_array().
-    Trả (canvas_bgr, counts_dict).
+    `out`: dict returned by MicroplatePipeline.run_array().
+    Returns (canvas_bgr, counts_dict).
     """
-    plate_gray = out['plate']
-    canvas = cv2.cvtColor(plate_gray, cv2.COLOR_GRAY2BGR)
+    plate_color = out.get('plate_color')
+    if plate_color is not None:
+        canvas = plate_color.copy()
+    else:
+        canvas = cv2.cvtColor(out['plate'], cv2.COLOR_GRAY2BGR)
     overlay = canvas.copy()
 
     counts = {'Growth': 0, 'NoGrowth': 0, 'NoAgar': 0}
+    # Prefer classification conf (RF); fall back to detection conf (YOLO) for legacy dicts
+    confs = out.get('confs') or [b[4] for b in out['boxes']]
 
-    for idx, ((x1, y1, x2, y2, conf), cls) in enumerate(zip(out['boxes'], out['classes'])):
+    for idx, ((x1, y1, x2, y2, _det_conf), cls, conf) in enumerate(
+            zip(out['boxes'], out['classes'], confs)):
         name = CLASS_NAMES.get(int(cls), str(cls))
         color = CLASS_COLORS[name]
         counts[name] = counts.get(name, 0) + 1
@@ -51,8 +57,8 @@ def draw_result(out, alpha_fill=0.15, box_thickness=2, show_labels=True,
 
 
 def save_png(canvas_bgr, path):
-    """Lưu canvas BGR ra PNG (BGR→RGB swap KHÔNG cần — imwrite nhận BGR)."""
+    """Save a BGR canvas to PNG (no BGR→RGB swap needed — imwrite expects BGR)."""
     ok = cv2.imwrite(str(path), canvas_bgr)
     if not ok:
-        raise IOError(f'Không ghi được ảnh ra {path}')
+        raise IOError(f'Could not write image to {path}')
     return path
