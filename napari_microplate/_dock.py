@@ -32,7 +32,7 @@ from qtpy.QtWidgets import (
 )
 
 from ._pipeline import CLASS_COLORS, CLASS_NAMES, get_pipeline
-from ._viz import draw_result, save_png
+from ._viz import draw_result, save_png as write_png  # `save_png` is also a _run_jobs flag
 
 
 def _to_gray_uint8(data):
@@ -229,7 +229,7 @@ class MicroplateDockWidget(QWidget):
                 canvas, _ = draw_result(out, show_labels=True)
                 out_path = save_dir / f"pipeline_{Path(name).stem or 'result'}.png"
                 try:
-                    save_png(canvas, out_path)
+                    write_png(canvas, out_path)
                     emit(f"{prefix} {name}: saved {out_path}")
                 except OSError as e:
                     emit(f"{prefix} {name}: ❌ could not save PNG — {e}")
@@ -317,7 +317,7 @@ class MicroplateDockWidget(QWidget):
             )
             wells_layer = self.viewer.layers[wells_name]
             wells_layer.description = (
-                "Border colored per class; black number = classification confidence (RF)\n"
+                "Border colored per class; black number = classification confidence (Stage 3 CNN)\n"
                 "🟢 Growth (green border)\n"
                 "🔴 NoGrowth (red border)\n"
                 "🟣 NoAgar (purple border)")

@@ -1,231 +1,150 @@
 """Full microplate pipeline: Stage 1 align → Stage 2 detect → Stage 3 classify.
 
-Ported from full_pipeline.ipynb. Changed: accepts a grayscale array directly
-(run_array) so the napari widget needs no temporary files. Models lazy-load once.
+Runs the ONNX release bundle through `acam.inference` (vendored in _vendor/acam,
+see scripts/sync_acam.py) — the same code path as the acam_asialab eval and the
+mobile app, so results match them:
+  - photos are capped to a 4800 px long side; portrait / non-3:2 frames are
+    rotated / padded before Stage 1 (any camera, any orientation);
+  - Stage 2 YOLO boxes are completed into the full 16×24 lattice → always 384
+    wells, in A1..P24 order (missed wells are interpolated from the grid);
+  - Stage 3 is the CNN on 64×64 well crops with the exported class weights; dark plates are brightness-
+    normalized first (one gain per plate, from the median well brightness).
+Accepts arrays directly (run_array) so the napari widget needs no temporary files.
+Models lazy-load once.
 """
 
-import os
 import sys
+import time
 from pathlib import Path
 
-import time
-
 import cv2
-import joblib
 import numpy as np
-import torch
-import torch.nn as nn
 
-from ._models import EfficientNetCorner, order_corners_tl_tr_br_bl
-from ._weights import resolve_weight
+from ._weights import resolve_weights_dir
 
-# ── The ch=1 ultralytics fork is VENDORED in the package (napari_microplate/_vendor).
-# _vendor goes to the front of sys.path so `import ultralytics` (and its internal
-# absolute imports) resolve to this vendored copy, not the pip package. ──
+# ── acam (torch-free inference part) is VENDORED in the package (napari_microplate/_vendor).
+# _vendor goes to the front of sys.path so `import acam` resolves to this copy. ──
 _VENDOR_DIR = Path(__file__).resolve().parent / "_vendor"
 if str(_VENDOR_DIR) not in sys.path:
     sys.path.insert(0, str(_VENDOR_DIR))
 
-# ─────────────────────────────────────────────
-# CONFIG — must match the notebook 1:1 (don't tweak individual values)
-# ─────────────────────────────────────────────
-STAGE1_VARIANT  = 'b3'
-STAGE1_IMG_SIZE = 896
+from acam import config as C  # noqa: E402
+from acam.geometry import canonical_warp  # noqa: E402
+from acam.grid import complete_grid  # noqa: E402
+from acam.inference import OnnxPipeline, limit_resolution  # noqa: E402
+from acam.quality import stage2_warnings  # noqa: E402
 
-STAGE2_CONF = 0.05
-STAGE2_IOU  = 0.15
-STAGE2_MAX  = 384
+CLASS_NAMES = dict(enumerate(C.CLASS_NAMES))                       # {0: 'Growth', 1: 'NoGrowth', 2: 'NoAgar'}
+CLASS_COLORS = {n: C.CLASS_COLORS_BGR[i] for i, n in CLASS_NAMES.items()}  # BGR
 
-STAGE3_SIZE = 64
-
-# Must match generate_stage2_data.py (PLATE_MARGIN = 0.08).
-PLATE_MARGIN = 0.08
-
-CLASS_NAMES = {0: 'Growth', 1: 'NoGrowth', 2: 'NoAgar'}
-CLASS_COLORS = {  # BGR
-    'Growth':   (0, 180, 0),
-    'NoGrowth': (0, 0, 220),
-    'NoAgar':   (200, 0, 200),
+QC_TEXT = {
+    "many_interpolated": "many wells were not seen by YOLO and were filled from the grid — check the plate corners",
+    "many_snapped": "many YOLO boxes were off the grid — check the plate corners",
+    "low_resolution": "wells are small in this image (low resolution) — classification may be less accurate",
 }
 
 
-def _get_device():
-    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+def _print(msg):
+    """Default log: print, tolerating legacy console codepages (e.g. cp1252) that cannot show →/emoji."""
+    try:
+        print(msg)
+    except UnicodeEncodeError:
+        print(msg.encode('ascii', 'replace').decode('ascii'))
 
 
 class MicroplatePipeline:
-    """Singleton-ish wrapper: loads the 3 models on first use, caches them afterwards."""
+    """Singleton-ish wrapper: loads the ONNX bundle on first use, caches it afterwards."""
 
-    def __init__(self, device=None):
-        self.device = device or _get_device()
-        self._model1 = None      # EfficientNetCorner
-        self._model2 = None      # YOLO
-        self._rf_model = None    # RandomForest
-        self._w1 = None
-        self._w2 = None
-        self._w3 = None
+    def __init__(self):
+        self._pipe = None
+        self.weights_dir = None
 
-    def _ensure_loaded(self, log=print):
-        if self._model1 is not None:
+    def _ensure_loaded(self, log=_print):
+        if self._pipe is not None:
             return
         log('[Init] Loading models (first time)...')
-        self._w1 = resolve_weight('stage1')
-        self._w2 = resolve_weight('stage2')
-        self._w3 = resolve_weight('stage3')
-        log(f'[Init] stage1 = {self._w1}\n'
-            f'[Init] stage2 = {self._w2}\n'
-            f'[Init] stage3 = {self._w3}')
-
-        # Stage 1
-        self._model1 = EfficientNetCorner(variant=STAGE1_VARIANT, dropout=0.0).to(self.device)
-        ckpt = torch.load(str(self._w1), map_location=self.device, weights_only=False)
-        state = ckpt['model_state'] if isinstance(ckpt, dict) and 'model_state' in ckpt else ckpt
-        self._model1.load_state_dict(state)
-        self._model1.eval()
-
-        # Stage 2 — imported after the fork has been added to sys.path
-        from ultralytics import YOLO
-        self._model2 = YOLO(str(self._w2))
-
-        # Stage 3
-        bundle = joblib.load(str(self._w3))
-        self._rf_model = bundle['model'] if isinstance(bundle, dict) and 'model' in bundle else bundle
-
-        dev = 'cuda' if self.device.type == 'cuda' else 'cpu'
-        log(f'[Init] ready on {dev}')
-
-    # ── Stage 1 ──────────────────────────────
-    @torch.no_grad()
-    def _stage1_align_array(self, img_gray, img_color=None):
-        """img_gray: 2D uint8; img_color: BGR uint8 of the same size (optional).
-
-        Returns (plate_gray, plate_color, ordered_corners_px). plate_color is
-        the original-color image warped with the exact same matrix M as
-        plate_gray (None when not provided).
-        """
-        h_o, w_o = img_gray.shape[:2]
-        img_r = cv2.resize(img_gray, (STAGE1_IMG_SIZE, STAGE1_IMG_SIZE)).astype(np.float32) / 255.0
-        img_r = (img_r - 0.485) / 0.229
-        t = torch.from_numpy(img_r).unsqueeze(0).unsqueeze(0).to(self.device)
-        pred = self._model1(t).cpu().numpy().reshape(4, 2)
-        corners_px = pred * np.array([w_o, h_o])
-        ordered = np.array(order_corners_tl_tr_br_bl(corners_px.tolist()), dtype=np.float32)
-
-        w_top    = np.linalg.norm(ordered[1] - ordered[0])
-        w_bottom = np.linalg.norm(ordered[2] - ordered[3])
-        h_left   = np.linalg.norm(ordered[3] - ordered[0])
-        h_right  = np.linalg.norm(ordered[2] - ordered[1])
-        plate_w = int(round((w_top + w_bottom) / 2))
-        plate_h = int(round((h_left + h_right) / 2))
-
-        out_w = int(round(plate_w * (1 + 2 * PLATE_MARGIN)))
-        out_h = int(round(plate_h * (1 + 2 * PLATE_MARGIN)))
-        pad_x = int(plate_w * PLATE_MARGIN)
-        pad_y = int(plate_h * PLATE_MARGIN)
-        dst = np.array([
-            [pad_x,               pad_y],
-            [pad_x + plate_w - 1, pad_y],
-            [pad_x + plate_w - 1, pad_y + plate_h - 1],
-            [pad_x,               pad_y + plate_h - 1],
-        ], dtype=np.float32)
-        M = cv2.getPerspectiveTransform(ordered, dst)
-        plate = cv2.warpPerspective(img_gray, M, (out_w, out_h), borderValue=0)
-        plate_color = (cv2.warpPerspective(img_color, M, (out_w, out_h), borderValue=0)
-                       if img_color is not None else None)
-        return plate, plate_color, ordered
-
-    # ── Stage 2 ──────────────────────────────
-    def _stage2_detect(self, plate_gray):
-        H, W = plate_gray.shape[:2]
-        res = self._model2(plate_gray, conf=STAGE2_CONF, iou=STAGE2_IOU,
-                           max_det=STAGE2_MAX, verbose=False, ch=1)[0]
-        boxes = []
-        if res.boxes is not None and len(res.boxes):
-            for b in res.boxes:
-                x1, y1, x2, y2 = b.xyxy[0].cpu().numpy().astype(int)
-                conf = float(b.conf[0])
-                boxes.append((int(x1), int(y1), int(x2), int(y2), conf))
-        return boxes
-
-    # ── Stage 3 ──────────────────────────────
-    def _stage3_classify(self, plate_gray, boxes, margin_ratio=0.05):
-        """Returns (classes, confs): conf = RandomForest max probability."""
-        if not boxes:
-            return [], []
-        H, W = plate_gray.shape[:2]
-        crops = []
-        for (x1, y1, x2, y2, _) in boxes:
-            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-            bw, bh = x2 - x1, y2 - y1
-            half_w = bw * (1 + 2 * margin_ratio) / 2
-            half_h = bh * (1 + 2 * margin_ratio) / 2
-            x1c, y1c = int(cx - half_w), int(cy - half_h)
-            x2c, y2c = int(cx + half_w), int(cy + half_h)
-            x1c, y1c = max(0, x1c), max(0, y1c)
-            x2c, y2c = min(W, x2c), min(H, y2c)
-            crop = (plate_gray[y1c:y2c, x1c:x2c]
-                    if x2c > x1c and y2c > y1c
-                    else np.zeros((STAGE3_SIZE, STAGE3_SIZE), dtype=np.uint8))
-            crop = cv2.resize(crop, (STAGE3_SIZE, STAGE3_SIZE), interpolation=cv2.INTER_AREA)
-            crops.append(crop)
-        X = np.stack(crops).reshape(-1, STAGE3_SIZE * STAGE3_SIZE).astype(np.float32) / 255.0
-        proba = self._rf_model.predict_proba(X)
-        # proba columns follow rf.classes_ (not indices 0..2) → map through classes_
-        classes = self._rf_model.classes_[proba.argmax(axis=1)].tolist()
-        confs = proba.max(axis=1).tolist()
-        return classes, confs
+        self.weights_dir = resolve_weights_dir(log)
+        self._pipe = OnnxPipeline(self.weights_dir)
+        log(f'[Init] weights = {self.weights_dir}\n'
+            f'[Init] ready (onnxruntime CPU, stage 3: {self._pipe.s3_meta.get("family")})')
 
     # ── Public API ───────────────────────────
     def run_array(self, img_gray, img_color=None, log=None):
-        """img_gray: 2D uint8 grayscale; img_color: BGR uint8 (optional) for color warp.
+        """img_gray: 2D uint8 grayscale; img_color: BGR uint8 of the same image (optional, preferred).
 
         log: callable receiving a string (default print) — streams per-stage logs.
-        Returns dict {orig, corners, plate, plate_color, boxes, classes, confs}.
+        Returns dict {orig, corners, plate, plate_color, boxes, classes, confs, interpolated, warnings,
+        contrast_boosted, brightness_gain}:
+          corners: 4 plate corners TL,TR,BR,BL in input-image px;
+          boxes: 384 (x1, y1, x2, y2, yolo_conf) on the aligned plate, A1..P24 row-major
+                 (yolo_conf = 0 for wells filled from the grid);
+          confs: Stage 3 probability of the predicted class.
         """
-        log = log or print
+        log = log or _print
         t0 = time.perf_counter()
-
         self._ensure_loaded(log)
-        if img_gray.ndim == 3:
-            img_gray = cv2.cvtColor(img_gray, cv2.COLOR_BGR2GRAY)
+        p = self._pipe
+
+        bgr = img_color if img_color is not None else cv2.cvtColor(img_gray, cv2.COLOR_GRAY2BGR)
+        h0, w0 = bgr.shape[:2]
+        work = limit_resolution(bgr)                  # long side ≤ MAX_IMAGE_SIDE (as the app)
+        scale = np.array([work.shape[1] / w0, work.shape[0] / h0])
 
         log('[Stage 1/3] Aligning plate...')
-        plate, plate_color, corners = self._stage1_align_array(img_gray, img_color)
+        corners = p.stage1(work)
+        warped, _, _ = canonical_warp(work, corners)
         log(f'[Stage 1/3] done in {time.perf_counter() - t0:.2f}s '
-            f'→ plate {plate.shape[1]}×{plate.shape[0]} px')
+            f'→ plate {warped.shape[1]}×{warped.shape[0]} px')
 
         t = time.perf_counter()
         log('[Stage 2/3] Detecting wells...')
-        boxes = self._stage2_detect(plate)
-        log(f'[Stage 2/3] {len(boxes)} wells in {time.perf_counter() - t:.2f}s')
+        # Dark / low-contrast plates: YOLO re-runs on a contrast-stretched copy when too many wells are missed
+        raw, grid, stretched = p.stage2_grid(
+            warped, lambda d: complete_grid(d, warped.shape[1], warped.shape[0], p.template))
+        n_interp = int((~grid.detected).sum())
+        if stretched:
+            log('[Stage 2/3] dark / low-contrast image: contrast boosted for detection')
+        log(f'[Stage 2/3] {len(raw)} YOLO boxes → {len(grid.boxes)} wells '
+            f'({n_interp} filled from grid) in {time.perf_counter() - t:.2f}s')
+        warnings = stage2_warnings(grid)
+        for w in warnings:
+            log(f'[Stage 2/3] ⚠ {QC_TEXT.get(w, w)}')
 
         t = time.perf_counter()
         log('[Stage 3/3] Classifying wells...')
-        classes, confs = self._stage3_classify(plate, boxes)
-        counts = {n: 0 for n in CLASS_NAMES.values()}
-        for cls in classes:
-            counts[CLASS_NAMES.get(int(cls), 'NoGrowth')] += 1
+        info = {}
+        classes, probs = p.stage3(warped, grid.boxes, info)
+        gain = float(info.get('stage3_gain', 1.0))
+        if gain > 1:
+            log(f'[Stage 3/3] dark image: brightness ×{gain:.2f} normalized before classification')
+        counts = {n: int((classes == i).sum()) for i, n in CLASS_NAMES.items()}
         log(f'[Stage 3/3] in {time.perf_counter() - t:.2f}s — '
             f'🟢 Growth={counts["Growth"]} | 🔴 NoGrowth={counts["NoGrowth"]} | '
             f'🟣 NoAgar={counts["NoAgar"]}')
         log(f'[Done] total {time.perf_counter() - t0:.2f}s')
 
+        b = np.round(grid.boxes).astype(int)
         return {
             'orig': img_gray,
-            'corners': corners,
-            'plate': plate,
-            'plate_color': plate_color,
-            'boxes': boxes,
-            'classes': classes,
-            'confs': confs,
+            'corners': (corners / scale).astype(np.float32),
+            'plate': cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY),
+            'plate_color': warped if img_color is not None else None,
+            'boxes': [(int(x1), int(y1), int(x2), int(y2), float(c))
+                      for (x1, y1, x2, y2), c in zip(b, grid.conf)],
+            'classes': classes.astype(int).tolist(),
+            'confs': probs[np.arange(len(classes)), classes].astype(float).tolist(),
+            'interpolated': (~grid.detected).tolist(),
+            'warnings': warnings,
+            'contrast_boosted': stretched,
+            'brightness_gain': gain,
         }
 
     def run(self, img_path):
         """Convenience for CLI/scripts: read an image file → run_array."""
-        img = cv2.imread(str(img_path), cv2.IMREAD_GRAYSCALE)
+        img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
         if img is None:
             raise FileNotFoundError(img_path)
-        return self.run_array(img)
+        return self.run_array(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), img_color=img)
 
 
 # Module-level singleton shared by the widget

@@ -1,14 +1,16 @@
-"""Push the 3 weight files to the HuggingFace Hub (renamed to canonical names).
+"""Push the ONNX model bundle to the HuggingFace Hub.
 
-Run (requires a prior `huggingface-cli login` or HF_TOKEN set):
+The bundle is the release exported by acam_asialab `pipelines/40_export_models.py`
+(`weights/release/` — the same models the mobile app ships). Run (requires a prior
+`huggingface-cli login` or HF_TOKEN set):
 
-    python scripts/upload_weights_to_hf.py
-    python scripts/upload_weights_to_hf.py --only stage2
-    python scripts/upload_weights_to_hf.py --version v1.2.0
+    python scripts/upload_weights_to_hf.py --version v2.0.0
+    python scripts/upload_weights_to_hf.py --release E:/projects/acam_asialab/weights/release --version v2.0.1
     python scripts/upload_weights_to_hf.py --repo <user>/napari-microplate-weights --private
 
 The plugin auto-detects the VERSION file on the repo: when it differs from the
-cached version, users' weights are re-downloaded automatically.
+cached version, users' bundles are re-downloaded automatically — always pass
+--version when uploading new models.
 """
 
 import argparse
@@ -16,35 +18,34 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_REPO = "tiendoan/napari-microplate-weights"
+sys.path.insert(0, str(REPO_ROOT))
 
-# Source projects holding the trained models
-ACAM = Path("E:/projects/acam_asialab")
+from napari_microplate._weights import BUNDLE_FILES, DEFAULT_HF_REPO  # noqa: E402
 
-# (stage key, local path, canonical file name on the repo)
-WEIGHT_MAP = {
-    "stage1": (ACAM / "stage_1_align_plate" / "best (13).pt",
-               "stage1_efficientnet_b3.pt"),
-    "stage2": (ACAM / "stage_2_detect_well" / "best (3).pt",
-               "stage2_yolov8n_well.pt"),
-    "stage3": (ACAM / "stage_3_classify_well" / "random_forest_well_classifier_aug.joblib",
-               "stage3_random_forest.joblib"),
-}
+DEFAULT_RELEASE = Path("E:/projects/acam_asialab/weights/release")
+# Provenance files uploaded alongside the bundle (not needed at runtime)
+EXTRA_FILES = ["model_manifest.json", "pipeline_config.json"]
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--repo", default=DEFAULT_REPO,
-                    help=f"HF repo id (default: {DEFAULT_REPO})")
+    ap.add_argument("--repo", default=DEFAULT_HF_REPO,
+                    help=f"HF repo id (default: {DEFAULT_HF_REPO})")
+    ap.add_argument("--release", default=str(DEFAULT_RELEASE),
+                    help=f"folder holding the exported bundle (default: {DEFAULT_RELEASE})")
     ap.add_argument("--private", action="store_true",
                     help="Create a private repo (default public)")
-    ap.add_argument("--only", choices=sorted(WEIGHT_MAP), default=None,
-                    help="Upload a single stage's weights instead of all three")
     ap.add_argument("--version", default=None,
-                    help="Also upload a VERSION file (e.g. v1.2.0) — bumps every "
-                         "user's cache so weights are re-downloaded")
+                    help="Also upload a VERSION file (e.g. v2.0.0) — bumps every "
+                         "user's cache so the bundle is re-downloaded")
     args = ap.parse_args()
+
+    release = Path(args.release)
+    missing = [f for f in BUNDLE_FILES if not (release / f).is_file()]
+    if missing:
+        sys.exit(f"Bundle incomplete in {release}: missing {', '.join(missing)} "
+                 f"(run acam_asialab pipelines/40_export_models.py first)")
 
     try:
         from huggingface_hub import HfApi
@@ -57,30 +58,16 @@ def main():
                           private=args.private, exist_ok=True)
     print(f"[HF] repo: {url}")
 
-    stages = [args.only] if args.only else sorted(WEIGHT_MAP)
-    for key in stages:
-        local, canonical = WEIGHT_MAP[key]
-        if not local.is_file():
-            print(f"  [SKIP] local file not found: {local}")
-            continue
-        size_mb = local.stat().st_size / (1024 * 1024)
-        print(f"  [UPLOAD] {key}: {local.name} ({size_mb:.1f} MB) -> {canonical}")
-        api.upload_file(
-            path_or_fileobj=str(local),
-            path_in_repo=canonical,
-            repo_id=args.repo,
-            repo_type="model",
-        )
-        print(f"          done: {canonical}")
+    for name in BUNDLE_FILES + [f for f in EXTRA_FILES if (release / f).is_file()]:
+        local = release / name
+        print(f"  [UPLOAD] {name} ({local.stat().st_size / (1024 * 1024):.1f} MB)")
+        api.upload_file(path_or_fileobj=str(local), path_in_repo=name,
+                        repo_id=args.repo, repo_type="model")
 
     if args.version:
         version = args.version if args.version.startswith("v") else f"v{args.version}"
-        api.upload_file(
-            path_or_fileobj=version.encode("utf-8"),
-            path_in_repo="VERSION",
-            repo_id=args.repo,
-            repo_type="model",
-        )
+        api.upload_file(path_or_fileobj=version.encode("utf-8"), path_in_repo="VERSION",
+                        repo_id=args.repo, repo_type="model")
         print(f"  [UPLOAD] VERSION -> {version}")
 
     print(f"\nDone. Verify: https://huggingface.co/{args.repo}")

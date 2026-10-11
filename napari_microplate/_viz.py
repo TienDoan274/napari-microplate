@@ -21,7 +21,7 @@ def draw_result(out, alpha_fill=0.15, box_thickness=2, show_labels=True,
     overlay = canvas.copy()
 
     counts = {'Growth': 0, 'NoGrowth': 0, 'NoAgar': 0}
-    # Prefer classification conf (RF); fall back to detection conf (YOLO) for legacy dicts
+    # Prefer classification conf (Stage 3); fall back to detection conf (YOLO) for legacy dicts
     confs = out.get('confs') or [b[4] for b in out['boxes']]
 
     for idx, ((x1, y1, x2, y2, _det_conf), cls, conf) in enumerate(

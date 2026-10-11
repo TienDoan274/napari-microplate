@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "napari-microplate"
-version = "0.2.0"
+version = "0.3.0"
 description = "napari plugin — full microplate image pipeline (align plate → detect wells → classify wells)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [{name = "Tien Doan"}]
-keywords = ["napari", "microplate", "YOLO", "EfficientNet", "biology", "image-analysis"]
+keywords = ["napari", "microplate", "YOLO", "EfficientNet", "ONNX", "biology", "image-analysis"]
 classifiers = [
     "Framework :: napari",
     "Programming Language :: Python :: 3",
@@ -27,20 +27,8 @@ dependencies = [
     "magicgui>=0.7",
     "huggingface_hub>=0.20",
     "numpy",
-    "opencv-python",
-    "matplotlib",
-    "tqdm",
-    "Pillow",
-    "PyYAML",
-    "requests",
-    "psutil",
-    "scipy",
-    "shapely",
-    "torch",
-    "torchvision",
-    "timm",
-    "joblib",
-    "scikit-learn",
+    "opencv-python>=4.5",
+    "onnxruntime>=1.16",
 ]
 
 [project.urls]

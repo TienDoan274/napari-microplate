@@ -9,8 +9,8 @@ programmatic (headless) use, see the [README](README.md).
 ```
 raw microplate image
    ├──► Stage 1 — Align plate      (EfficientNet-B3 corner regression)
-   ├──► Stage 2 — Detect wells     (YOLOv8n, grayscale, one box per well)
-   └──► Stage 3 — Classify wells   (Random Forest: Growth / NoGrowth / NoAgar
+   ├──► Stage 2 — Detect wells     (YOLOv8n + lattice completion → always 384 wells)
+   └──► Stage 3 — Classify wells   (CNN: Growth / NoGrowth / NoAgar
                                     + confidence score)
 ```
 
@@ -49,11 +49,11 @@ viewer stays responsive — and every stage streams into the **Logs** panel
 [14:02:11] ▶ Running pipeline on 1 layer(s): 25Q-18L
 [14:02:11] 25Q-18L: starting
 [14:02:11] [Init] Loading models (first time)...
-[14:02:27] [Init] ready on cuda
+[14:02:27] [Init] ready (onnxruntime CPU, stage 3: cnn)
 [14:02:27] [Stage 1/3] Aligning plate...
 [14:02:29] [Stage 1/3] done in 2.10s → plate 3800×2531 px
 [14:02:29] [Stage 2/3] Detecting wells...
-[14:02:30] [Stage 2/3] 384 wells in 1.30s
+[14:02:30] [Stage 2/3] 386 YOLO boxes → 384 wells (0 filled from grid) in 1.30s
 [14:02:30] [Stage 3/3] Classifying wells...
 [14:02:30] [Stage 3/3] in 0.30s — 🟢 Growth=342 | 🔴 NoGrowth=3 | 🟣 NoAgar=39
 [14:02:30] [Done] total 3.70s
@@ -61,7 +61,7 @@ viewer stays responsive — and every stage streams into the **Logs** panel
 [14:02:31] ✅ Done: 384 wells
 ```
 
-> The very first run downloads the model weights (~700 MB) from the
+> The very first run downloads the model bundle (~60 MB) from the
 > HuggingFace Hub and then caches them locally — subsequent starts are fast.
 
 ![Run logs](docs/images/02-run-logs.png)
@@ -84,7 +84,7 @@ is hidden** so the result is immediately visible:
 | 🔴 red | NoGrowth |
 | 🟣 purple | NoAgar |
 
-The number on each well (e.g. `0.85`) is the Random Forest confidence — the
+The number on each well (e.g. `0.85`) is the Stage 3 CNN confidence — the
 probability of the predicted class. The run summary in the log panel also
 reports the mean confidence across all wells.
 
@@ -127,8 +127,7 @@ boxes, corner ticks and `class conf` labels — ready for reports.
 
 | Symptom | Fix |
 |---------|-----|
-| First run is slow | Weights are downloading once (~700 MB); watch the log panel for progress |
-| Download error / offline machine | Pre-download the 3 weight files and set `MICROPLATE_WEIGHTS_DIR` (see [README](README.md#configuration)) |
-| Pipeline runs on CPU, slow | Install a CUDA build of PyTorch (see [README](README.md#gpu-acceleration-optional-recommended)) |
+| First run is slow | The model bundle is downloading once (~60 MB); watch the log panel for progress |
+| Download error / offline machine | Pre-download the bundle files and set `MICROPLATE_WEIGHTS_DIR` (see [README](README.md#configuration)) |
 | Re-running a layer duplicates layers | It doesn't — same-name result layers are replaced automatically |
-| Wells look wrong | Check the log panel: Stage 2 reports how many wells were detected; a very low count means the raw photo is too dark/blurry for detection |
+| Wells look wrong | Check the log panel: Stage 2 reports how many wells YOLO found and how many were filled from the grid. A ⚠ warning (many wells filled from the grid / off the grid) usually means the plate corners are off; `low_resolution` means the wells are too small in the photo for reliable classification |

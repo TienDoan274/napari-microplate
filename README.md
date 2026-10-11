@@ -12,15 +12,26 @@ The plugin runs a three-stage pipeline directly in the napari viewer and
 renders the result as overlay layers you can inspect interactively.
 
 ```
-raw microplate image
+raw microplate image (any camera, any resolution, landscape or portrait)
    │
    ├──► Stage 1 — Align plate       (EfficientNet-B3 corner regression, grayscale)
    │       4-corner detection → perspective warp → canonical plate
    ├──► Stage 2 — Detect wells      (YOLOv8n, single-channel grayscale, ch=1)
-   │       bounding box per well
-   └──► Stage 3 — Classify wells    (Random Forest)
-           Growth / NoGrowth / NoAgar
+   │       YOLO boxes → completed into the full 16×24 lattice → always 384 wells (A1..P24)
+   └──► Stage 3 — Classify wells    (CNN on 64×64 well crops)
+           Growth / NoGrowth / NoAgar + confidence
 ```
+
+All three models are ONNX files run with onnxruntime — the same models and the
+same pre/post-processing as the acam_asialab Python evaluation and the
+mobile app, so the plugin returns the same result on the same image.
+
+Dark or low-contrast photos are handled automatically:
+- Stage 2 re-runs YOLO on a contrast-stretched copy when too many wells are missed;
+- Stage 3 brightens the whole plate by one gain (from the median well brightness) when
+  it is darker than the training photos. Normal photos are left untouched.
+
+Both are reported in the log and in the result (`contrast_boosted`, `brightness_gain`).
 
 ## Installation
 
@@ -28,22 +39,11 @@ raw microplate image
 pip install napari-microplate
 ```
 
-This installs the plugin and all its pure-Python dependencies, **including
-PyTorch (CPU build)**. On first run the model weights (~700 MB total) are
-downloaded automatically from the HuggingFace Hub and cached under
-`~/.cache/napari_microplate/`.
-
-### GPU acceleration (optional, recommended)
-
-The CPU PyTorch build works but Stage 1 + Stage 2 are noticeably faster on GPU.
-To use a CUDA GPU, install a CUDA-enabled PyTorch **before** or **after** the
-plugin:
-
-```bash
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
-```
-
-The plugin auto-detects CUDA via `torch.cuda.is_available()`.
+This installs the plugin and its dependencies (napari, OpenCV, onnxruntime —
+**no PyTorch needed**). On first run the model bundle (~60 MB) is downloaded
+automatically from the HuggingFace Hub and cached under
+`~/.cache/napari_microplate/bundle/`. Inference runs on the CPU (a few seconds
+per plate).
 
 > 📖 **Step-by-step guide with screenshots:** see [USAGE.md](USAGE.md).
 
@@ -90,18 +90,31 @@ If **Save PNG** is ticked, one annotated PNG per image is written as
 | Environment variable | Purpose | Default |
 |----------------------|---------|---------|
 | `MICROPLATE_HF_REPO` | HuggingFace repo id for the weights | `tiendoan/napari-microplate-weights` |
-| `MICROPLATE_WEIGHTS_DIR` | Local folder of pre-downloaded weights (skip download) | *unset* |
-| `MICROPLATE_STAGE1_WEIGHTS` / `MICROPLATE_STAGE2_WEIGHTS` / `MICROPLATE_STAGE3_WEIGHTS` | Direct path to a single stage's weight file — overrides everything else (test a new model without touching the cache) | *unset* |
+| `MICROPLATE_WEIGHTS_DIR` | Local folder holding the model bundle (skip download) — e.g. acam_asialab `weights/release/` to test newly exported models | *unset* |
 
-To run fully offline, download the three weight files into a folder and set
+To run fully offline, put the bundle files into a folder and set
 `MICROPLATE_WEIGHTS_DIR` to that folder:
 
 ```
 $MICROPLATE_WEIGHTS_DIR/
-  stage1_efficientnet_b3.pt
-  stage2_yolov8n_well.pt
-  stage3_random_forest.joblib
+  stage1_corners.onnx
+  stage2_wells.onnx
+  stage3_classifier.onnx
+  stage3_meta.json
+  grid_template.json
 ```
+
+### Updating the models
+
+The bundle is exported by acam_asialab `pipelines/40_export_models.py` into
+`weights/release/`. To ship new models:
+
+```bash
+python scripts/sync_acam.py                              # re-vendor acam if its code changed
+python scripts/upload_weights_to_hf.py --version v2.0.1  # upload bundle + bump VERSION
+```
+
+Users' caches refresh automatically when the HF `VERSION` changes.
 
 ## Programmatic use (without the GUI)
 
@@ -111,9 +124,12 @@ from napari_microplate._pipeline import MicroplatePipeline
 pipe = MicroplatePipeline()          # loads weights lazily on first run
 result = pipe.run("plate.png")       # path to a raw microplate image
 
-print(result["boxes"])               # [(x1,y1,x2,y2,conf), ...]
+print(result["boxes"])               # 384 × (x1,y1,x2,y2,yolo_conf), A1..P24 row-major
 print(result["classes"])             # [0, 1, 2, ...]  (0=Growth,1=NoGrowth,2=NoAgar)
 print(result["confs"])               # classification confidence per well
+print(result["interpolated"])        # True = well filled from the grid (YOLO missed it)
+print(result["warnings"])            # QC codes, e.g. ["low_resolution"]
+print(result["brightness_gain"])     # 1.0 = normal photo; > 1 = dark plate brightened before Stage 3
 ```
 
 To get the aligned plate in original colors, pass the BGR image alongside the
@@ -132,9 +148,10 @@ Copyright (C) 2026 Tien Doan. Distributed under the
 **GNU Affero General Public License v3.0 or later (AGPL-3.0+)** — see
 [LICENSE](LICENSE).
 
-This package vendors a modified copy of [Ultralytics 8.3.2](https://github.com/ultralytics/ultralytics)
-(AGPL-3.0) under `napari_microplate/_vendor/` to support single-channel
-grayscale well detection. See [NOTICE](NOTICE) for details.
+This package vendors the inference modules of the acam library under
+`napari_microplate/_vendor/acam/` (synced by `scripts/sync_acam.py`). The
+Stage 2 model was trained with a modified Ultralytics fork (AGPL-3.0). See
+[NOTICE](NOTICE) for details.
 
 ## Citation
 

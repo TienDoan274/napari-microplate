@@ -7,26 +7,24 @@ Licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0+).
 See LICENSE for the full text.
 
 
-Vendored third-party code
--------------------------
+Vendored code
+-------------
 
-This package includes a vendored copy of Ultralytics 8.3.2 in
-`napari_microplate/_vendor/ultralytics/`, modified to support single-channel
-grayscale input (`ch=1`) at inference time for well detection.
+`napari_microplate/_vendor/acam/` is a copy of the inference modules of the
+`acam` library (acam_asialab project, same author), synced with
+`scripts/sync_acam.py`. It runs the exported ONNX models exactly like the
+project's Python evaluation and mobile app.
 
-  Original project:  https://github.com/ultralytics/ultralytics
-  Upstream license:  GNU Affero General Public License v3.0 (AGPL-3.0)
-  Upstream copyright: Ultralytics Inc.
-
-The vendored source retains its original AGPL-3.0 license. Because AGPL-3.0 is
-a strong copyleft license, the combination (this plugin + vendored ultralytics)
-is distributed under AGPL-3.0-or-later. See section 13 of the LICENSE for
-network-use obligations if you modify and serve this software over a network.
+Earlier versions (<= 0.2.0) vendored a modified copy of Ultralytics 8.3.2
+(AGPL-3.0, https://github.com/ultralytics/ultralytics). Since 0.3.0 the
+Stage 2 YOLO model is run as ONNX through onnxruntime and Ultralytics is no
+longer bundled. The Stage 2 model itself was trained with that Ultralytics
+fork (AGPL-3.0).
 
 
 Model weights
 -------------
 
-Pre-trained model weights are downloaded on first run from the HuggingFace Hub
-and are not bundled with this package. License terms for the weights are
-governed by the repository from which they are fetched.
+Pre-trained model weights (ONNX) are downloaded on first run from the
+HuggingFace Hub and are not bundled with this package. License terms for the
+weights are governed by the repository from which they are fetched.
