@@ -76,6 +76,8 @@ CLASS_COLORS_BGR = {
 PLATE_MARGIN = 0.08          # canvas warp nới thêm 8% mỗi phía quanh plate
 STAGE1_IMG_SIZE = 896
 STAGE1_MEAN, STAGE1_STD = 0.485, 0.229
+# Stage 1 bản 3 kênh (thí nghiệm ảnh màu): RGB, chuẩn hoá ImageNet từng kênh
+STAGE1_MEAN_RGB, STAGE1_STD_RGB = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 
 # Ảnh đầu vào từ mọi nguồn (máy ảnh 40+ MP, điện thoại, ảnh chụp màn hình, camera kém) — bước 44 đo độ bền
 MAX_IMAGE_SIDE = 4800        # cạnh dài > 4800 px -> thu về 4800 (INTER_AREA) ngay sau khi đọc ảnh = "ảnh làm việc": mọi toạ
@@ -179,6 +181,9 @@ STAGE3_PHOTO_WB = (0.85, 1.15)
 # Augment quang học khi train (STAGE3_PHOTO_*) chỉ đạt dark 0.868 nhưng mất 0.013 macro-F1 crop thường (CV).
 STAGE3_PLATE_REF_GRAY = 141.0
 STAGE3_PLATE_GAIN_MAX = 2.5
+# CNN: graph ONNX lấy trung bình softmax của crop ở 4 hướng xoay 90° (acam.export._SoftmaxTTA) -> kết quả gần như
+# không phụ thuộc hướng plate. Bước 31 ghi vào stage3_meta.json ("tta_rot4"); bước 40 và Stage3Bundle đọc từ meta.
+STAGE3_TTA_ROT4 = True
 # Biến thể eval tất định (bước 31 trên crop out-of-fold, 32 trên crop test, 44 trên ảnh nguyên tấm)
 EVAL_DARK = (0.55, 0.85)                                # (gain, contrast): như 27193
 EVAL_CAST_WB = ((1.15, 1.0, 0.85), (0.85, 1.0, 1.15))   # hệ số B,G,R: lệch cân bằng trắng ±15% (lạnh / ấm)

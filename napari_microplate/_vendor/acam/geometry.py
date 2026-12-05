@@ -25,13 +25,17 @@ def order_corners(pts):
     return np.array([top[0], top[1], bot[1], bot[0]], np.float64)
 
 
-def canonical_warp_params(corners, margin=C.PLATE_MARGIN):
+def canonical_warp_params(corners, margin=C.PLATE_MARGIN, rotation=0):
     """Góc plate (px, thứ tự bất kỳ) -> (M 3x3, (out_w, out_h), info).
 
     Plate được nắn thành chữ nhật plate_w x plate_h (trung bình 2 cạnh đối), đặt lùi vào
     pad = margin*plate mỗi phía trên canvas (1+2*margin) lần kích thước plate.
+    rotation: số lần xoay ảnh ra 90° THEO CHIỀU KIM ĐỒNG HỒ (lấy mod 4; app: nút "Rotate 90°" ở Stage 1).
+    Làm bằng cách dịch vòng thứ tự 4 góc trước khi tính ma trận -> vẫn chỉ 1 lần nội suy; k = 1: góc trên-trái
+    của ảnh ra là góc dưới-trái (BL) của plate trên ảnh gốc.
     """
-    o = order_corners(corners)
+    k = int(rotation) % 4
+    o = np.roll(order_corners(corners), k, axis=0)
     plate_w = round_half_up((np.linalg.norm(o[1] - o[0]) + np.linalg.norm(o[2] - o[3])) / 2)
     plate_h = round_half_up((np.linalg.norm(o[3] - o[0]) + np.linalg.norm(o[2] - o[1])) / 2)
     out_w = round_half_up(plate_w * (1 + 2 * margin))
@@ -43,13 +47,13 @@ def canonical_warp_params(corners, margin=C.PLATE_MARGIN):
                     [pad_x + plate_w - 1, pad_y + plate_h - 1],
                     [pad_x, pad_y + plate_h - 1]], np.float32)
     M = cv2.getPerspectiveTransform(o.astype(np.float32), dst)
-    info = {"plate_w": plate_w, "plate_h": plate_h, "pad_x": pad_x, "pad_y": pad_y}
+    info = {"plate_w": plate_w, "plate_h": plate_h, "pad_x": pad_x, "pad_y": pad_y, "rotation": k}
     return M, (out_w, out_h), info
 
 
-def canonical_warp(img, corners, margin=C.PLATE_MARGIN):
+def canonical_warp(img, corners, margin=C.PLATE_MARGIN, rotation=0):
     """Warp ảnh (gray/BGR) về plate chuẩn; ngoài ảnh gốc = 0 (đen). -> (warped, M, info)."""
-    M, size, info = canonical_warp_params(corners, margin)
+    M, size, info = canonical_warp_params(corners, margin, rotation)
     warped = cv2.warpPerspective(img, M, size, flags=cv2.INTER_LINEAR,
                                  borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     return warped, M, info

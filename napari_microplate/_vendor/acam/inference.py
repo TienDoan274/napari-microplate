@@ -58,10 +58,15 @@ def load_photo(path):
 # ─────────────────────────────────────────────
 # Stage 1
 # ─────────────────────────────────────────────
-def preprocess_stage1(img_bgr, size=C.STAGE1_IMG_SIZE):
-    """Khung Stage 1 (gray/BGR) -> tensor (1,1,size,size): resize KHÔNG giữ tỉ lệ, (x/255 - mean)/std.
+def preprocess_stage1(img_bgr, size=C.STAGE1_IMG_SIZE, in_ch=1):
+    """Khung Stage 1 (gray/BGR) -> tensor (1,in_ch,size,size): resize KHÔNG giữ tỉ lệ, (x/255 - mean)/std.
+    in_ch=3 (thí nghiệm ảnh màu): BGR -> RGB, chuẩn hoá ImageNet từng kênh.
     INTER_LINEAR_EXACT (không phải INTER_LINEAR): OpenCV bản ARM (Android, HAL Carotene) cho INTER_LINEAR lệch ±1 mức
     xám ở ~15% pixel so với x86 -> góc Stage 1 lệch 1-3 px; bản EXACT cho kết quả giống hệt bit trên mọi nền tảng."""
+    if in_ch == 3:
+        rgb = cv2.resize(img_bgr, (size, size), interpolation=cv2.INTER_LINEAR_EXACT)[..., ::-1]
+        x = (rgb.astype(np.float32) / 255.0 - np.float32(C.STAGE1_MEAN_RGB)) / np.float32(C.STAGE1_STD_RGB)
+        return np.ascontiguousarray(x.transpose(2, 0, 1))[None].astype(np.float32)
     g = cv2.resize(to_gray(img_bgr), (size, size), interpolation=cv2.INTER_LINEAR_EXACT)
     x = (g.astype(np.float32) / 255.0 - C.STAGE1_MEAN) / C.STAGE1_STD
     return x[None, None].astype(np.float32)
@@ -98,15 +103,17 @@ def border_median(gray, frac=C.STAGE1_PAD_BORDER_FRAC):
     return int(np.searchsorted(cum, (len(v) + 1) // 2))
 
 
-def stage1_input(img_bgr, size=C.STAGE1_IMG_SIZE):
-    """Ảnh làm việc -> (tensor Stage 1, T px khung -> px ảnh, (w, h) khung)."""
-    g = to_gray(img_bgr)
+def stage1_input(img_bgr, size=C.STAGE1_IMG_SIZE, in_ch=1):
+    """Ảnh làm việc -> (tensor Stage 1, T px khung -> px ảnh, (w, h) khung). in_ch=3: giữ màu, pad bằng trung vị
+    viền từng kênh."""
+    g = to_gray(img_bgr) if in_ch == 1 else img_bgr
     f = stage1_frame(g.shape[1], g.shape[0])
     if f["rotate"]:
         g = cv2.rotate(g, cv2.ROTATE_90_CLOCKWISE)
     if any(f["pad"]):
-        g = cv2.copyMakeBorder(g, *f["pad"], cv2.BORDER_CONSTANT, value=border_median(g))
-    return preprocess_stage1(g, size), f["T"], f["canvas"]
+        val = border_median(g) if g.ndim == 2 else [border_median(np.ascontiguousarray(g[..., k])) for k in range(3)]
+        g = cv2.copyMakeBorder(g, *f["pad"], cv2.BORDER_CONSTANT, value=val)
+    return preprocess_stage1(g, size, in_ch), f["T"], f["canvas"]
 
 
 def stage1_corners(pred, T, canvas_wh):
@@ -118,16 +125,22 @@ def stage1_corners(pred, T, canvas_wh):
 # ─────────────────────────────────────────────
 # Stage 2
 # ─────────────────────────────────────────────
-def contrast_stretch(gray, pct):
-    """Gray uint8 -> kéo giãn tuyến tính percentile pct=(lo, hi) % về 0..255. Percentile lấy theo histogram (giá trị
-    nhỏ nhất có tần suất tích luỹ >= n*p/100) và LUT số nguyên làm tròn .5 lên -> Dart port giống hệt bit."""
+def stretch_lut(gray, pct):
+    """LUT kéo giãn tuyến tính percentile pct=(lo, hi) % của ảnh gray về 0..255 (None nếu ảnh phẳng). Percentile lấy
+    theo histogram (giá trị nhỏ nhất có tần suất tích luỹ >= n*p/100), LUT số nguyên làm tròn .5 lên."""
     c = np.cumsum(np.bincount(gray.ravel(), minlength=256))
     a, b = (int(np.searchsorted(c, c[-1] * p / 100.0, side="left")) for p in pct)
     if b <= a:
-        return gray
+        return None
     v = np.arange(256, dtype=np.int64)
-    lut = np.clip(((v - a) * 510 + (b - a)) // (2 * (b - a)), 0, 255).astype(np.uint8)
-    return lut[gray]
+    return np.clip(((v - a) * 510 + (b - a)) // (2 * (b - a)), 0, 255).astype(np.uint8)
+
+
+def contrast_stretch(img, pct):
+    """Gray (hoặc BGR) uint8 -> kéo giãn tương phản bằng stretch_lut tính trên gray -> Dart port giống hệt bit.
+    Ảnh màu (thí nghiệm YOLO 3 kênh): cùng LUT cho cả 3 kênh."""
+    lut = stretch_lut(to_gray(img), pct)
+    return img if lut is None else lut[img]
 
 
 def letterbox(img, size=C.STAGE2_IMG_SIZE, pad=C.STAGE2_PAD_VALUE):
@@ -141,6 +154,14 @@ def letterbox(img, size=C.STAGE2_IMG_SIZE, pad=C.STAGE2_PAD_VALUE):
     out = np.full((size, size) + img.shape[2:], pad, img.dtype)
     out[top:top + nh, left:left + nw] = resized
     return out, r, left, top
+
+
+def yolo_tensor(lb):
+    """Ảnh letterbox 640 -> tensor YOLO /255: gray (1,1,640,640); BGR -> RGB (1,3,640,640) như lúc train
+    (Ultralytics đổi BGR -> RGB khi nạp ảnh)."""
+    if lb.ndim == 2:
+        return (lb.astype(np.float32) / 255.0)[None, None]
+    return np.ascontiguousarray(lb[..., ::-1].transpose(2, 0, 1))[None].astype(np.float32) / 255.0
 
 
 def nms(boxes, iou_thr):
@@ -198,18 +219,21 @@ class OnnxPipeline:
         # Bộ release tự chứa template lưới (bước 40) -> chạy được ngoài repo (vd. plugin napari)
         tpl = wd / C.GRID_TEMPLATE_JSON.name
         self.template = template or GridTemplate.load(tpl if tpl.is_file() else C.GRID_TEMPLATE_JSON)
+        # Số kênh input theo chính file ONNX (1 = gray như app; 3 = bản thí nghiệm ảnh màu)
+        self.s1_ch = int(self.s1.get_inputs()[0].shape[1])
+        self.s2_ch = int(self.s2.get_inputs()[0].shape[1])
 
     def stage1(self, img_bgr):
         s = self.s1
-        x, T, wh = stage1_input(img_bgr)
+        x, T, wh = stage1_input(img_bgr, in_ch=self.s1_ch)
         return stage1_corners(s.run(None, {s.get_inputs()[0].name: x})[0], T, wh)
 
     def stage2(self, warped_bgr, stretch=None):
-        g = to_gray(warped_bgr)
+        g = to_gray(warped_bgr) if self.s2_ch == 1 else warped_bgr
         if stretch:
             g = contrast_stretch(g, stretch)
         g, r, left, top = letterbox(g)
-        x = (g.astype(np.float32) / 255.0)[None, None]
+        x = yolo_tensor(g)
         s = self.s2
         out0 = s.run([s.get_outputs()[0].name], {s.get_inputs()[0].name: x})[0]
         return decode_yolo(out0, r, left, top)
@@ -245,16 +269,18 @@ class OnnxPipeline:
         w = meta.get("class_prob_weights", [1.0] * probs.shape[1])
         return np.argmax(probs * np.asarray(w)[None], 1), probs
 
-    def run(self, img_bgr, corners=None, classify=True, anchors=None, counts=None, refine=True):
+    def run(self, img_bgr, corners=None, classify=True, anchors=None, counts=None, refine=True, rotation=0):
         """Ảnh chụp -> limit_resolution (như app) -> 3 stage. Toạ độ vào / ra theo ảnh LÀM VIỆC (res.image_scale).
         corners: góc có sẵn (vd. góc GT, hoặc góc user chỉnh tay trên app) -> bỏ qua Stage 1.
-        anchors (3,4) + counts (n12, n13): chế độ tay Stage 2 như app — lưới 16x24 và refine -> lai với YOLO,
-        còn lại -> thuần hình học (không chạy YOLO)."""
+        anchors (3,4) hoặc (4,4) + counts (n12, n13): chế độ tay Stage 2 như app — lưới 16x24 và refine -> lai với
+        YOLO, còn lại -> thuần hình học (không chạy YOLO).
+        rotation: số lần xoay plate sau warp 90° theo chiều kim đồng hồ (nút "Rotate 90°" của app); res.corners
+        vẫn là TL, TR, BR, BL trên ảnh gốc, res.M đã gồm phép xoay."""
         h0, w0 = img_bgr.shape[:2]
         img_bgr = limit_resolution(img_bgr)
         scale = (img_bgr.shape[1] / w0, img_bgr.shape[0] / h0)
         corners = self.stage1(img_bgr) if corners is None else order_corners(corners)
-        warped, M, _ = canonical_warp(img_bgr, corners)
+        warped, M, winfo = canonical_warp(img_bgr, corners, rotation=rotation)
         h, w = warped.shape[:2]
         stretched = False
         if anchors is None:
@@ -265,7 +291,8 @@ class OnnxPipeline:
         else:
             raw = np.zeros((0, 5))
             grid = grid_from_anchors(anchors, *counts)
-        res = PipelineResult(corners, M, warped, raw, grid, image_scale=scale, extra={"stage2_stretched": stretched})
+        res = PipelineResult(corners, M, warped, raw, grid, image_scale=scale,
+                             extra={"stage2_stretched": stretched, "rotation": winfo["rotation"]})
         if classify and self.s3 is not None:
             res.classes, res.probs = self.stage3(warped, grid.boxes, res.extra)
         return res

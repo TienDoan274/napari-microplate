@@ -12,7 +12,8 @@
      detection không ghép được (FP) bị loại.
 
 Chế độ tay trên app (khi tự động sai): 3 box user vẽ ① đầu-trái, ② đầu-phải cùng hàng, ③ cuối-trái cùng cột
-+ số well mỗi chiều -> `anchor_homography` (affine dạng đóng). Lưới 16x24: dùng làm H ban đầu cho complete_grid
+(+ tuỳ chọn box ④ ở góc đối diện ①) + số well mỗi chiều -> `anchor_homography` (3 box: affine dạng đóng;
+4 box: homography qua 4 điểm, theo được phối cảnh còn lại sau warp). Lưới 16x24: dùng làm H ban đầu cho complete_grid
 (lai với YOLO, `grid_from_anchors_refined`); kích thước khác hoặc tắt YOLO: `grid_from_anchors` (thuần hình học).
 
 Thứ tự kết quả là thứ tự lưới (r, c) hàng-trước: với ảnh plate nằm ngang đúng chiều (như ảnh gốc
@@ -314,7 +315,7 @@ def complete_grid(boxes, img_w, img_h, template, margin=C.PLATE_MARGIN, gates=C.
 
 
 # ─────────────────────────────────────────────
-# Chế độ tay (app): lưới từ 3 box ① đầu-trái, ② đầu-phải cùng hàng, ③ cuối-trái cùng cột
+# Chế độ tay (app): lưới từ 3 box ① đầu-trái, ② đầu-phải cùng hàng, ③ cuối-trái cùng cột (+ ④ góc đối diện ①)
 # ─────────────────────────────────────────────
 def is_hybrid_counts(n12, n13):
     """Số well nhập tay đúng lưới 16x24 (hướng nào cũng được) -> tinh chỉnh được bằng YOLO + complete_grid."""
@@ -322,23 +323,38 @@ def is_hybrid_counts(n12, n13):
 
 
 def anchor_centers_wh(anchor_boxes):
-    """(3,4) x1,y1,x2,y2 -> tâm (3,2), (w, h) trung bình."""
-    b = np.asarray(anchor_boxes, np.float64).reshape(3, 4)
+    """(K,4) x1,y1,x2,y2 (K = 3 hoặc 4) -> tâm (K,2), (w, h) trung bình."""
+    b = np.asarray(anchor_boxes, np.float64).reshape(-1, 4)
+    if len(b) not in (3, 4):
+        raise ValueError(f"can 3 hoac 4 box tay, nhan {len(b)}")
     return (b[:, :2] + b[:, 2:]) / 2, (float((b[:, 2] - b[:, 0]).mean()), float((b[:, 3] - b[:, 1]).mean()))
 
 
-def anchor_homography(anchor_boxes, n12, n13):
-    """-> (H, cols, rows): H (affine, dạng đóng) lưới (c, r) -> px trên canvas warp.
+def anchor_lattice_corners(n12, n13, k):
+    """-> (toạ độ lưới (c, r) của k box đầu trong ①②③④, cols, rows).
     n12 = số well từ ① tới ② (kể cả 2 đầu), n13 = từ ① tới ③.
     Trục c của lattice là trục có COLS well, như LATTICE / initial_homography: nếu (n12, n13) == (ROWS, COLS)
     (plate dọc) thì c chạy theo ①→③, r theo ①→② — nhờ vậy thứ tự box giống chế độ tự động.
-    Kích thước khác: c theo ①→② (cols = n12), r theo ①→③ (rows = n13)."""
-    c, _ = anchor_centers_wh(anchor_boxes)
+    Kích thước khác: c theo ①→② (cols = n12), r theo ①→③ (rows = n13). ④ luôn là góc (cols-1, rows-1)."""
     if (n12, n13) == (C.ROWS, C.COLS):
         cols, rows = n13, n12
-        ex, ey = (c[2] - c[0]) / (cols - 1), (c[1] - c[0]) / (rows - 1)
+        corn = [[0, 0], [0, rows - 1], [cols - 1, 0], [cols - 1, rows - 1]]
     else:
         cols, rows = n12, n13
+        corn = [[0, 0], [cols - 1, 0], [0, rows - 1], [cols - 1, rows - 1]]
+    return np.array(corn[:k], np.float64), cols, rows
+
+
+def anchor_homography(anchor_boxes, n12, n13):
+    """-> (H, cols, rows): H lưới (c, r) -> px trên canvas warp.
+    3 box: affine dạng đóng (well cách đều, lưới hình bình hành). 4 box: homography qua đúng 4 tâm box."""
+    c, _ = anchor_centers_wh(anchor_boxes)
+    corn, cols, rows = anchor_lattice_corners(n12, n13, len(c))
+    if len(c) == 4:
+        return fit_homography(corn, c), cols, rows
+    if (n12, n13) == (C.ROWS, C.COLS):
+        ex, ey = (c[2] - c[0]) / (cols - 1), (c[1] - c[0]) / (rows - 1)
+    else:
         ex, ey = (c[1] - c[0]) / (cols - 1), (c[2] - c[0]) / (rows - 1)
     H = np.array([[ex[0], ey[0], c[0, 0]], [ex[1], ey[1], c[0, 1]], [0, 0, 1]], np.float64)
     return H, cols, rows
@@ -349,15 +365,27 @@ def affine_pitch(H):
     return float((np.hypot(H[0, 0], H[1, 0]) + np.hypot(H[0, 1], H[1, 1])) / 2)
 
 
+def anchor_grid_pitch(H, cols, rows, k):
+    """Bước lưới (px) của lưới tay. 3 box (affine): affine_pitch như trước; 4 box (homography): trung bình
+    khoảng cách 2 nút kề nhau của lưới rows x cols qua H (như lattice_pitch)."""
+    if k == 3:
+        return affine_pitch(H)
+    lat = np.array([(cc, r) for r in range(rows) for cc in range(cols)], np.float64)
+    g = apply_h(H, lat).reshape(rows, cols, 2)
+    dx = np.linalg.norm(np.diff(g, axis=1), axis=2).mean()
+    dy = np.linalg.norm(np.diff(g, axis=0), axis=2).mean()
+    return float((dx + dy) / 2)
+
+
 def grid_from_anchors(anchor_boxes, n12, n13):
-    """Thuần hình học: rows x cols box đều nhau, tâm = H·(c, r), kích thước = trung bình 3 box tay.
+    """Thuần hình học: rows x cols box, tâm = H·(c, r), kích thước = trung bình các box tay.
     Thứ tự hàng-trước theo lattice (như complete_grid). detected = False toàn bộ."""
     H, cols, rows = anchor_homography(anchor_boxes, n12, n13)
-    _, (bw, bh) = anchor_centers_wh(anchor_boxes)
+    c, (bw, bh) = anchor_centers_wh(anchor_boxes)
     lat = np.array([(cc, r) for r in range(rows) for cc in range(cols)], np.float64)
     nodes = apply_h(H, lat)
     n = rows * cols
-    pitch = affine_pitch(H)
+    pitch = anchor_grid_pitch(H, cols, rows, len(c))
     out = np.concatenate([nodes - [bw / 2, bh / 2], nodes + [bw / 2, bh / 2]], 1)
     return GridResult(out, np.zeros(n), np.zeros(n, bool), np.full(n, -1, int), H, pitch, 0, (0, 0),
                       np.zeros(n, bool), rows, cols)
@@ -365,13 +393,13 @@ def grid_from_anchors(anchor_boxes, n12, n13):
 
 def snap_anchors(anchor_boxes, boxes, pitch, gate=C.GRID_GATES[0]):
     """Mỗi box tay -> box YOLO có tâm gần nhất nếu cách < gate * pitch (user vẽ lệch vài px, YOLO chính xác ~1 px).
-    Sai số 3 box bị khuếch đại khi ngoại suy ra xa (tới ~23 lần bước lưới) nên phải hút về detection trước."""
-    a = np.asarray(anchor_boxes, np.float64).reshape(3, 4).copy()
+    Sai số box tay bị khuếch đại khi ngoại suy ra xa (tới ~23 lần bước lưới) nên phải hút về detection trước."""
+    a = np.asarray(anchor_boxes, np.float64).reshape(-1, 4).copy()
     boxes = np.asarray(boxes, np.float64).reshape(-1, 5)
     if not len(boxes):
         return a
     centers = (boxes[:, :2] + boxes[:, 2:4]) / 2
-    for k in range(3):
+    for k in range(len(a)):
         d = np.linalg.norm(centers - (a[k, :2] + a[k, 2:]) / 2, axis=1)
         j = int(np.argmin(d))
         if d[j] < gate * pitch:
@@ -380,10 +408,11 @@ def snap_anchors(anchor_boxes, boxes, pitch, gate=C.GRID_GATES[0]):
 
 
 def grid_from_anchors_refined(boxes, img_w, img_h, template, anchor_boxes, n12, n13):
-    """Lai: 3 box tay hút về YOLO -> lưới ban đầu (thay template + căn thô) -> ghép / fit / dịch ±1 / snap với YOLO
+    """Lai: các box tay hút về YOLO -> lưới ban đầu (thay template + căn thô) -> ghép / fit / dịch ±1 / snap với YOLO
     như tự động. Chỉ dùng khi is_hybrid_counts(n12, n13)."""
-    H, _, _ = anchor_homography(anchor_boxes, n12, n13)
-    snapped = snap_anchors(anchor_boxes, boxes, affine_pitch(H))
+    H, cols, rows = anchor_homography(anchor_boxes, n12, n13)
+    k = len(np.asarray(anchor_boxes).reshape(-1, 4))
+    snapped = snap_anchors(anchor_boxes, boxes, anchor_grid_pitch(H, cols, rows, k))
     H0, _, _ = anchor_homography(snapped, n12, n13)
     _, wh = anchor_centers_wh(anchor_boxes)
     return complete_grid(boxes, img_w, img_h, template, H0=H0, box_wh=wh)
